@@ -49,6 +49,14 @@
      * etiqueta de bot aquí lo delata antes de que escriba una palabra (regla
      * #114). Se personaliza con `agente.subtitulo_widget` en el config. */
     headerSubtitle: "Adelantos de citas para visa",
+    /* Consulta del resultado del acceso (19-nov): mientras un acceso está en verificación,
+     * el widget pregunta cada 15-20 s si ya llegó el resultado (en la web no hay push). */
+    consultaWebhook:      null,
+    consultaCadaMs:       15000,          /* + hasta consultaJitterMs al azar: 15-20 s */
+    consultaJitterMs:     5000,
+    consultaMaxMs:        15 * 60 * 1000, /* tope desde que el chat dijo «recibí tus datos» */
+    consultaBackoffMaxMs: 60000,
+    consultaTimeoutMs:    10000,
 
 
     welcomeMessage: "🙋🏻‍♀️ ¡Hola! Soy Adela, especialista en adelantar las fechas de citas para la visa a los Estados Unidos.\n\n✅ ¿Ya tienes listo el formulario DS-160 para obtener tu visa a EE.UU.?"
@@ -57,6 +65,7 @@
   for (var k in DEFAULTS) { if (CFG[k] === undefined || CFG[k] === null) CFG[k] = DEFAULTS[k]; }
   if (!CFG.webhook)      CFG.webhook      = CFG.n8nBase + '/webhook/adelantosvisa-agent';
   if (!CFG.leadsWebhook) CFG.leadsWebhook = CFG.n8nBase + '/webhook/adelantosvisa-leads';
+  if (!CFG.consultaWebhook) CFG.consultaWebhook = CFG.n8nBase + '/webhook/adelantosvisa-acceso-estado';
 
   /* ¿El fondo del chip del logo es oscuro? Decide el color del ícono de
    * fallback del launcher (regla #95): primario sobre blanco, blanco sobre un
@@ -554,6 +563,124 @@
     });
   }
 
+  /* ---------------- Consulta del resultado del acceso (19-nov-2026) ----------------
+   * Cuando la persona manda el correo y la contraseña de la embajada, el chat contesta
+   * «recibí tus datos, te aviso por aquí» y el servidor de Luis los verifica en segundos o
+   * minutos. En la web no hay push, así que sin esto el aviso solo aparecía cuando la persona
+   * volvía a escribir. Ahora el widget pregunta al endpoint `adelantosvisa-acceso-estado`:
+   *   · arranca cuando la respuesta del chat trae `status` = acceso_recibido / acceso_pendiente
+   *     (campo EXPLÍCITO que ya manda «Respond Credencial»; no se adivina por el texto);
+   *   · consulta cada 15-20 s, SOLO con la pestaña visible (Page Visibility) y nunca durante un
+   *     turno del chat (ese turno ya lee el resultado por su cuenta);
+   *   · se detiene con el aviso, cuando el endpoint dice que no hay nada en verificación, con un
+   *     4xx, al reiniciar la conversación o a los 15 min; 429/5xx/red → backoff hasta 60 s;
+   *   · el estado vive en sessionStorage: un refresh retoma la consulta en vez de perderla.
+   * El endpoint marca `mostrado_en` con un update condicional, así que entre el chat y el
+   * widget el aviso se muestra UNA vez: el que llegue primero. */
+  var CONSULTA_KEY = SS_PREFIX + 'consulta_acceso';
+  var consultaTimer = null;
+  var consultaEnVuelo = false;
+  var consultaFallos = 0;
+
+  function pestanaVisible() {
+    return !(typeof document.visibilityState === 'string' && document.visibilityState === 'hidden');
+  }
+  /* La sesión vigente SIN tocar `session_last`: una consulta automática no es actividad de la
+   * persona y no debe estirar el TTL de inactividad (regla #61). */
+  function sesionActual() {
+    try { return sessionStorage.getItem(SS_PREFIX + 'session_id') || ''; } catch (e) { return ''; }
+  }
+  function leerConsulta() {
+    try {
+      var c = JSON.parse(sessionStorage.getItem(CONSULTA_KEY) || 'null');
+      if (c && typeof c.sid === 'string' && c.sid && typeof c.desde === 'number') return c;
+    } catch (e) { /* ilegible = no hay consulta */ }
+    return null;
+  }
+  function guardarConsulta(c) {
+    try {
+      if (c) sessionStorage.setItem(CONSULTA_KEY, JSON.stringify(c));
+      else sessionStorage.removeItem(CONSULTA_KEY);
+    } catch (e) { /* quota: la consulta sigue en memoria hasta el próximo refresh */ }
+  }
+  function cadenciaConsulta() {
+    return CFG.consultaCadaMs + Math.floor(Math.random() * (CFG.consultaJitterMs + 1));
+  }
+  function esperaConFallos(n) {
+    return Math.min(cadenciaConsulta() * Math.pow(2, n), CFG.consultaBackoffMaxMs);
+  }
+  function detenerConsulta() {
+    if (consultaTimer) { clearTimeout(consultaTimer); consultaTimer = null; }
+    consultaFallos = 0;
+    guardarConsulta(null);
+  }
+  function programarConsulta(ms) {
+    if (consultaTimer) { clearTimeout(consultaTimer); consultaTimer = null; }
+    if (!pestanaVisible()) return;      /* se retoma en el visibilitychange */
+    consultaTimer = setTimeout(consultaTick, ms);
+  }
+  /* Arranca (o reinicia el reloj de) la consulta. Un acceso nuevo tras un «no pudimos
+   * ingresar» vuelve a tener sus 15 minutos. */
+  function iniciarConsulta() {
+    var sid = sesionActual();
+    if (!sid) return;
+    consultaFallos = 0;
+    guardarConsulta({ sid: sid, desde: Date.now() });
+    programarConsulta(cadenciaConsulta());
+  }
+  /* El resultado se pinta igual que una respuesta del chat. Si el panel nunca se abrió en
+   * esta carga, solo se guarda: restoreHistory() lo pinta al abrir (si no, saldría dos veces). */
+  function mostrarResultadoAcceso(texto) {
+    if (welcomed) pushBot(texto);
+    else saveMessage('bot', texto);
+  }
+  function consultaTick() {
+    consultaTimer = null;
+    var c = leerConsulta();
+    if (!c) return;
+    var ahora = Date.now();
+    if (c.sid !== sesionActual() || ahora - c.desde > CFG.consultaMaxMs || c.desde > ahora + 60000) { detenerConsulta(); return; }
+    if (!pestanaVisible()) return;
+    if (isBusy || consultaEnVuelo) { programarConsulta(cadenciaConsulta()); return; }
+
+    consultaEnVuelo = true;
+    var ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+    var corte = setTimeout(function () { if (ctrl) ctrl.abort(); }, CFG.consultaTimeoutMs);
+    fetch(CFG.consultaWebhook, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId: c.sid }),
+      signal: ctrl ? ctrl.signal : undefined
+    })
+    .then(function (r) {
+      clearTimeout(corte);
+      if (r.status === 429 || r.status >= 500) return { reintentar: true };
+      if (!r.ok) return { parar: true };
+      return r.json().then(function (d) { return { datos: d }; }, function () { return { reintentar: true }; });
+    }, function () {
+      clearTimeout(corte);
+      return { reintentar: true };
+    })
+    .then(function (res) {
+      consultaEnVuelo = false;
+      /* La conversación cambió mientras la consulta viajaba (reinicio o TTL): la respuesta ya no es de ella. */
+      if (!leerConsulta() || sesionActual() !== c.sid) return;
+      if (res.parar) { detenerConsulta(); return; }
+      if (res.reintentar) { consultaFallos += 1; programarConsulta(esperaConFallos(consultaFallos)); return; }
+      var d = res.datos || {};
+      if (typeof d.mensaje === 'string' && d.mensaje) { detenerConsulta(); mostrarResultadoAcceso(d.mensaje); return; }
+      if (d.pendiente === true) { consultaFallos = 0; programarConsulta(cadenciaConsulta()); return; }
+      detenerConsulta();
+    });
+  }
+  /* Volver a la pestaña consulta enseguida (1 s) en vez de esperar el ciclo completo. */
+  if (typeof document.addEventListener === 'function') {
+    document.addEventListener('visibilitychange', function () {
+      if (!pestanaVisible()) { if (consultaTimer) { clearTimeout(consultaTimer); consultaTimer = null; } return; }
+      if (leerConsulta() && !consultaTimer && !consultaEnVuelo) programarConsulta(1000);
+    });
+  }
+
   /* ---------------- Lead form (honeypot anti-bot) ---------------- */
   function showLeadForm(prefill) {
     if ($msgs.querySelector('.ijv-form')) { scrollToBottom(); return; }
@@ -643,6 +770,11 @@
         var reply = (data && (data.output || data.response || data.text)) || 'Disculpa, no pude procesar tu mensaje. ¿Puedes reformularlo?';
         pushBot(reply);
 
+        /* Consulta del resultado del acceso: por el campo `status` del chat, nunca por el texto. */
+        var st = (data && typeof data.status === 'string') ? data.status : '';
+        if (st === 'acceso_recibido' || st === 'acceso_pendiente') iniciarConsulta();
+        else if (st === 'acceso_verificado' || st === 'acceso_incorrecto') detenerConsulta();   /* lo mostró el chat */
+
         var showsForm = (data && (data.lead_intent || data.showForm)) || wantsContactForm(text);
         var wantsContactBtn = false; /* derivar_tras_calificar: el botón no sale por palabras sueltas de la respuesta. El agente pasa el caso con lo que ya sabe de la persona; un «Contactar al equipo» al primer «equipo» o «asesor» le llega al equipo sin contexto (Lumicam, 29-set-2026). */
         var ctas = [];
@@ -722,11 +854,21 @@
   launcher.addEventListener('click', openChat);
   $close.addEventListener('click', closeChat);
   $reset.addEventListener('click', function () {
+    detenerConsulta();   /* la conversación nueva no tiene ningún acceso en verificación */
     resetSession();
     $msgs.innerHTML = '';
     showToast('Conversación reiniciada');
     setTimeout(showWelcome, 250);
   });
+
+  /* Refresh a mitad de una verificación: se retoma la consulta (pronto, 2 s) si sigue siendo
+   * la misma conversación; si no, se descarta. */
+  (function retomarConsulta() {
+    var c = leerConsulta();
+    if (!c) return;
+    if (c.sid !== sesionActual()) { guardarConsulta(null); return; }
+    programarConsulta(2000);
+  })();
 
   /* ---------------- API pública opcional ---------------- */
   window.adelantosvisaAgent = {
